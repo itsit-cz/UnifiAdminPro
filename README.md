@@ -65,6 +65,17 @@ OU studentů, tříd, vyřazených a zaměstnanců (*Načíst seznam OU*), **Ote
 do tunelu přesměrování `127.0.0.1:25347 → řadič:636`, takže AD ve škole je dostupné i z DC.
 Výchozí OU odpovídají dosavadnímu synchronizačnímu nástroji (`OU=Students,OU=Accounts,DC=vossp,DC=cze`).
 
+## NFC karty podle UID
+
+V detailu uživatele (UniFi → Uživatelé) lze kartu přidat **zadáním NFC UID** (např. `A0342879`, tlačítko ⇄ obrátí
+pořadí bajtů), **načtením ze čtečky** nebo tokenem. Přidání podle UID použije import karty třetí strany
+(`POST /credentials/nfc_cards/import`, UniFi Access **3.3.10+**, oprávnění `edit:credential` a `view:credential`),
+do přezdívky karty zapíše UID a kartu přiřadí uživateli. Pokud karta s tímto UID už existuje, použije se
+(u jiného uživatele po potvrzení přeřazení).
+
+API UniFi Access NFC UID u karty nevrací – SyncPro si UID karet přidaných přes něj pamatuje (`syncpro.db`).
+U starších karet je UID „neznámé“; tlačítko „…“ ukáže všechna data karty z UniFi.
+
 ## Osoby a anomálie (interní databáze)
 
 SyncPro si v `/app/data/syncpro.db` (SQLite) vede **osoby**: jedna osoba může mít víc Edookit ID

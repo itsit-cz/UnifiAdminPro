@@ -392,7 +392,13 @@
 
     <section class="usec">
       <h3>NFC karty</h3>
-      <table class="mini"><tbody id="uCards"></tbody></table>
+      <table class="mini"><thead><tr><th>NFC UID</th><th>Identifikační číslo</th><th>Přezdívka</th><th></th></tr></thead><tbody id="uCards"></tbody></table>
+      <div class="bar" style="margin-top:10px">
+        <input id="uCardUid" class="grow" placeholder="NFC UID, např. A0342879" style="text-transform:uppercase;font-family:monospace">
+        <button class="btn sm" title="Obrátit pořadí bajtů (A0342879 ⇄ 792834A0)" onclick="uidSwap()">⇄</button>
+        <button class="btn sm primary" onclick="addCardUid()">Přidat kartu podle UID</button>
+      </div>
+      <div class="hint">UID zadávejte tak, jak ho ukazuje UniFi Access u karty („NFC UID“). Tlačítko ⇄ obrátí pořadí bajtů (tvar z AD ↔ Edookit).</div>
       <div class="bar" style="margin-top:10px">
         <select id="uReader" class="grow"></select>
         <button class="btn sm primary" id="uEnrollBtn" onclick="enroll()">💳 Načíst kartu ze čtečky</button>
@@ -703,10 +709,14 @@ function renderUser() {
   const pin = u.pin_code && (u.pin_code.token || u.pin_code);
   $('#uPinState').innerHTML = pin ? '🔢 PIN je nastaven' : '<span class="mute">PIN není nastaven</span>';
   $('#uPinDel').disabled = !pin;
-  $('#uCards').innerHTML = (u.nfc_cards || []).map(c => `<tr><td>💳 <b>${esc(c.id)}</b></td>
-      <td class="mute">${esc(c.type || '')}</td>
-      <td class="act"><button class="btn sm danger" onclick="removeCard('${esc(c.token)}','${esc(c.id)}')">Odebrat</button></td></tr>`).join('')
-    || '<tr><td class="mute">Žádná karta</td></tr>';
+  $('#uCards').innerHTML = (u.nfc_cards || []).map((c, i) => `<tr>
+      <td>💳 ${c.uid ? `<b style="font-family:monospace">${esc(c.uid)}</b>` : '<span class="mute" title="UniFi API UID karty neposílá a SyncPro ho nemá uložené – kartu odeberte a přidejte podle UID">neznámé</span>'}
+        ${c.uid_source ? `<div class="mute" style="font-size:11px">${esc(c.uid_source)}</div>` : ''}</td>
+      <td>${esc(c.display_id || c.id || '')}</td>
+      <td class="mute">${esc(c.alias || '')}${c.status && c.status !== 'assigned' ? ` <span class="pill DEACTIVATED">${esc(c.status)}</span>` : ''}</td>
+      <td class="act">${c.detail && Object.keys(c.detail).length ? `<button class="btn sm" title="Všechna data karty z UniFi" onclick="cardRaw(${i})">…</button>` : ''}
+        <button class="btn sm danger" onclick="removeCard('${esc(c.token)}','${esc(c.uid || c.display_id || c.id)}')">Odebrat</button></td></tr>`).join('')
+    || '<tr><td class="mute" colspan="4">Žádná karta</td></tr>';
   $('#uPlates').innerHTML = (u.license_plates || []).map(p => `<tr><td>🚗 <b>${esc(p.credential)}</b></td>
       <td class="mute">${p.credential_status === 'active' ? 'aktivní' : esc(p.credential_status || '')}</td>
       <td class="act"><button class="btn sm danger" onclick="removePlate('${esc(p.id)}','${esc(p.credential)}')">Odebrat</button></td></tr>`).join('')
@@ -744,6 +754,28 @@ async function assignCard(token) {
     await api('PUT', `/api/users/${CUR.id}/cards`, {token, force_add: true});
   }
 }
+function uidSwap() {
+  const v = $('#uCardUid').value.replace(/[\s:-]/g, '').toUpperCase();
+  if (!/^([0-9A-F]{2})+$/.test(v)) return toast('Zadejte UID v hexadecimálním tvaru', false);
+  $('#uCardUid').value = v.match(/../g).reverse().join('');
+}
+function cardRaw(i) {
+  const c = CUR.nfc_cards[i];
+  $('#sTitle').textContent = `Karta ${c.uid || c.display_id || ''} – data z UniFi`;
+  $('#sBody').innerHTML = kvTable(c.detail);
+  $('#sdlg').showModal();
+}
+const addCardUid = () => run(async () => {
+  const v = $('#uCardUid').value.trim(); if (!v) throw new Error('Zadejte NFC UID');
+  let r;
+  try { r = await api('POST', `/api/users/${CUR.id}/cards/uid`, {uid: v}); }
+  catch (e) {
+    if (!/Potvrďte přeřazení/.test(e.message) || !confirm(e.message + '\n\nPřeřadit kartu tomuto uživateli?')) throw e;
+    r = await api('POST', `/api/users/${CUR.id}/cards/uid`, {uid: v, force_add: true});
+  }
+  $('#uCardUid').value = ''; await reloadUser(); toast(`Karta ${r.uid} přidána` + (r.display_id ? ` (č. ${r.display_id})` : ''));
+});
+$('#uCardUid').addEventListener('keydown', e => { if (e.key === 'Enter') addCardUid(); });
 const addCardManual = () => run(async () => {
   const t = $('#uCardToken').value.trim(); if (!t) throw new Error('Zadejte token karty');
   await assignCard(t); $('#uCardToken').value = ''; await reloadUser();
