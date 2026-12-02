@@ -1393,6 +1393,9 @@ def db():
         status TEXT NOT NULL, title TEXT, detail TEXT, created TEXT, updated TEXT, last_seen TEXT,
         resolved_by TEXT, resolved_at TEXT, resolution TEXT);
     CREATE INDEX IF NOT EXISTS ix_person_ek_person ON person_ek(person_id);
+    CREATE TABLE IF NOT EXISTS nfc_card (
+        token TEXT PRIMARY KEY, uid TEXT, display_id TEXT, source TEXT, created TEXT, updated TEXT);
+    CREATE INDEX IF NOT EXISTS ix_nfc_uid ON nfc_card(uid);
     """)
     return con
 
@@ -2396,6 +2399,10 @@ async def get_user(uid: str, who: str = Depends(auth)):
     u["role_id"] = (await membership()).get(uid)
     u["can_manage"] = can_manage(cfg, get_account(cfg, who), u["role_id"])
     try:
+        u["nfc_cards"] = await enrich_cards(u.get("nfc_cards") or [])
+    except Exception:  # noqa: BLE001 – detail karet je jen doplněk
+        traceback.print_exc()
+    try:
         u["own_policies"] = await own_policies(uid)
     except HTTPException:     # starší UniFi Access bez only_user_policies – odhad z politik role
         inh = (await group_policy_ids([u["role_id"]])).get(u["role_id"], set())
@@ -2426,6 +2433,129 @@ async def remove_pin(uid: str, who: str = Depends(auth)):
     return {"ok": True}
 
 
+# ---------------------------------------------------------------- NFC UID
+# API UniFi Access u karty vrací display_id („Identifikační číslo karty“), alias („Přezdívka“) a token;
+# NFC UID je podle dokumentace jen v odpovědi importu. SyncPro proto při přidání podle UID zapíše UID
+# do přezdívky a zároveň si vazbu token → UID uloží do své databáze.
+_UID_FIELDS = ("nfc_uid", "uid", "nfc_id", "card_uid", "card_no", "card_number", "serial_number")
+_HEX_UID = re.compile(r"^(?:[0-9A-F]{8}|[0-9A-F]{14}|[0-9A-F]{20})$")
+
+
+def norm_uid(v) -> str:
+    u = re.sub(r"[\s:\-]", "", str(v or "")).upper()
+    if not _HEX_UID.match(u):
+        raise HTTPException(400, "NFC UID musí být 8, 14 nebo 20 hexadecimálních znaků (např. A0342879)")
+    return u
+
+
+def uid_from_card(card: dict | None) -> tuple[str | None, str | None]:
+    """(UID, odkud) z detailu karty v UniFi – jen z pole s UID (přezdívka UID být nemusí)."""
+    card = card or {}
+    for f in _UID_FIELDS:
+        v = re.sub(r"[\s:\-]", "", str(card.get(f) or "")).upper()
+        if _HEX_UID.match(v):
+            return v, f"UniFi ({f})"
+    return None, None
+
+
+def nfc_db_get(tokens: list[str]) -> dict:
+    if not tokens:
+        return {}
+    with _db_lock, db() as con:
+        return {r["token"]: dict(r) for r in con.execute(
+            f"SELECT * FROM nfc_card WHERE token IN ({','.join('?' * len(tokens))})", tokens).fetchall()}
+
+
+def nfc_db_put(token: str, uid: str | None, display_id: str | None, source: str):
+    now = _now()
+    with _db_lock, db() as con:
+        con.execute("INSERT INTO nfc_card(token, uid, display_id, source, created, updated) VALUES (?,?,?,?,?,?) "
+                    "ON CONFLICT(token) DO UPDATE SET uid=COALESCE(excluded.uid, nfc_card.uid), "
+                    "display_id=COALESCE(excluded.display_id, nfc_card.display_id), updated=excluded.updated",
+                    (token, uid, display_id, source, now, now))
+
+
+async def card_detail(token: str) -> dict:
+    body = await ua.request("GET", f"/credentials/nfc_cards/tokens/{token}", raise_on_code=False)
+    return (body.get("data") or {}) if body.get("code") == "SUCCESS" else {}
+
+
+async def enrich_cards(cards: list[dict]) -> list[dict]:
+    toks = [c.get("token") for c in cards if c.get("token")]
+    dets = await asyncio.gather(*(card_detail(t) for t in toks), return_exceptions=True)
+    det = {t: (d if isinstance(d, dict) else {}) for t, d in zip(toks, dets)}
+    local = nfc_db_get(toks)
+    out = []
+    for c in cards:
+        d = det.get(c.get("token"), {})
+        uid, src = uid_from_card(d)
+        if not uid and local.get(c.get("token"), {}).get("uid"):
+            uid, src = local[c["token"]]["uid"], "databáze SyncPro"
+        out.append({**c, "display_id": d.get("display_id") or c.get("id"), "alias": d.get("alias"),
+                    "card_type": d.get("card_type"), "status": d.get("status"), "uid": uid, "uid_source": src,
+                    "detail": {k: v for k, v in d.items() if k not in ("user",)}})
+    return out
+
+
+async def find_card_by_uid(uid: str) -> dict | None:
+    """Karta už v inventáři – podle přezdívky / pole UID v UniFi nebo podle databáze SyncPro."""
+    with _db_lock, db() as con:
+        r = con.execute("SELECT token FROM nfc_card WHERE uid=? ORDER BY updated DESC", (uid,)).fetchone()
+    if r:
+        d = await card_detail(r["token"])
+        if d and d.get("status") != "deleted":
+            return d
+    try:
+        inventory = await ua.all_pages("/credentials/nfc_cards/tokens")
+    except HTTPException:     # starší UniFi Access bez seznamu karet
+        inventory = []
+    for d in inventory:   # SyncPro zapisuje UID i do přezdívky
+        if d.get("status") != "deleted" and (uid_from_card(d)[0] == uid or str(d.get("alias") or "").upper() == uid):
+            return d
+    return None
+
+
+class CardUidIn(BaseModel):
+    uid: str
+    force_add: bool = False
+
+
+@app.post("/api/users/{uid}/cards/uid")
+async def add_card_uid(uid: str, c: CardUidIn, who: str = Depends(auth)):
+    """Přidá kartu podle NFC UID: import karty třetí strany (přezdívka = UID) a přiřazení uživateli."""
+    await check_scope(who, uid)
+    nfc = norm_uid(c.uid)
+    token, how = None, "import"
+    existing = await find_card_by_uid(nfc)
+    if existing:
+        owner = existing.get("user_id")
+        if owner == uid:
+            raise HTTPException(409, f"Karta {nfc} už je tomuto uživateli přiřazena")
+        if owner and not c.force_add:
+            name = (existing.get("user") or {}).get("name") or owner
+            raise HTTPException(409, f"Karta {nfc} je přiřazena uživateli {name}. Potvrďte přeřazení.")
+        token, how = existing["token"], "existující karta"
+    else:
+        body = await ua.request("POST", "/credentials/nfc_cards/import",
+                                files={"file": ("cards.csv", f"{nfc},{nfc}\n".encode(), "text/csv")},
+                                raise_on_code=False)
+        if body.get("code") != "SUCCESS":
+            hint = (" – import karet podle UID vyžaduje UniFi Access 3.3.10 nebo novější"
+                    if "NOT_FOUND" in str(body.get("code")) or body.get("code") is None else "")
+            raise HTTPException(400, f"Import karty selhal: {body.get('code')}: {body.get('msg')}{hint}")
+        rec = next((x for x in body.get("data") or [] if str(x.get("nfc_id", "")).upper() == nfc), None) \
+            or next(iter(body.get("data") or []), {})
+        token = rec.get("token")
+        if not token:
+            raise HTTPException(400, f"UniFi kartu {nfc} nepřijal (prázdný token) – zkontrolujte, zda není přezdívka "
+                                     f"už použita jinou kartou a zda jsou povoleny karty třetích stran")
+    await ua.request("PUT", f"/users/{uid}/nfc_cards", json={"token": token, "force_add": c.force_add})
+    d = await card_detail(token)
+    nfc_db_put(token, nfc, d.get("display_id"), "ručně (UID)")
+    audit(who, "card_add", {"user_id": uid, "card": nfc, "how": how})
+    return {"ok": True, "uid": nfc, "display_id": d.get("display_id"), "how": how}
+
+
 @app.put("/api/users/{uid}/cards")
 async def add_card(uid: str, c: CardIn, who: str = Depends(auth)):
     await check_scope(who, uid)
@@ -2433,6 +2563,11 @@ async def add_card(uid: str, c: CardIn, who: str = Depends(auth)):
     if not token:
         raise HTTPException(400, "Chybí token karty")
     await ua.request("PUT", f"/users/{uid}/nfc_cards", json={"token": token, "force_add": c.force_add})
+    try:
+        d = await card_detail(token)
+        nfc_db_put(token, uid_from_card(d)[0], d.get("display_id"), "čtečka / token")
+    except Exception:  # noqa: BLE001
+        pass
     audit(who, "card_add", {"user_id": uid, "card": token[-6:]})
     return {"ok": True}
 
