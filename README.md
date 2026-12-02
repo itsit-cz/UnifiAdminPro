@@ -67,14 +67,17 @@ Výchozí OU odpovídají dosavadnímu synchronizačnímu nástroji (`OU=Student
 
 ## Brána a závora (GSM, nastavení přes SMS)
 
-UniFi → **Brána a závora**: u uživatele se zadá telefon (`+420`/`+421` + 9 číslic) a zaškrtnutím se přidá do zařízení.
-Nastavení → **Brána a závora (GSM)**: zařízení (název, maximum čísel – výchozí brána 10, závora 100, číslo zařízení,
-heslo, první pozice, šablony SMS „přidat“ a „odebrat“) a **kvóty rolí** (součet ≤ maximum zařízení; role bez kvóty
-může přidat jen správce).
+GSM modul přijímá `HESLO ADD č1, č2, …`, `HESLO DEL č1, …` a `HESLO LIST` (odpověď: čísla v několika SMS,
+poslední končí `konec/end`).
 
-Každé číslo dostane v zařízení pozici. Změny čekají jako „SMS k odeslání“ – SyncPro vygeneruje texty SMS podle šablony
-(proměnné `{heslo} {pozice} {pozice2} {pozice3} {cislo} {cislo_00} {cislo_bez_predvolby}`), ty se odešlou z telefonu
-a pak se označí jako odeslané. **Šablony je nutné upravit podle návodu konkrétního GSM modulu.**
+- UniFi → **Brána a závora**: telefon uživatele (`+420`/`+421` + 9 číslic), zaškrtnutí do zařízení, kvóty rolí.
+- **SMS k odeslání**: čekající změny sloučené do SMS po dávkách (závora 10 čísel, brána 1), nejdřív DEL, pak ADD;
+  po odeslání z telefonu se označí jako odeslané.
+- **📥 Načíst výpis LIST**: vložené odpovědi zařízení se porovnají se SyncPro – známá čísla = v zařízení,
+  chybějící se zařadí k přidání (jen u úplného výpisu s „konec/end“), neznámá čísla lze přiřadit uživateli nebo smazat.
+- **🔄 Nahrát vše znovu**: návod a SMS pro smazání všech čísel podle posledního výpisu a nahrání všech platných.
+- Nastavení → **Brána a závora (GSM)**: maximum, číslo zařízení, heslo, šablony (`{heslo}`, `{cisla}`), čísel v SMS,
+  formát čísla (9 číslic / +420 / 00420), kvóty rolí.
 
 ## NFC karty podle UID
 

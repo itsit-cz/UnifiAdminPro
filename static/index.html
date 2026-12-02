@@ -271,10 +271,9 @@
     </div>
     <div class="card form admin-only" style="max-width:900px">
       <h2>Brána a závora (GSM)</h2>
-      <div class="hint">Zařízení ovládaná přes SMS, maximum čísel, číslo zařízení a šablony nastavovacích SMS.
-        Proměnné: <code>{heslo}</code>, <code>{pozice}</code> (1, 2…), <code>{pozice2}</code> (01), <code>{pozice3}</code> (001),
-        <code>{cislo}</code> (+420777123456), <code>{cislo_00}</code> (00420777123456), <code>{cislo_bez_predvolby}</code> (777123456).
-        <b>Šablony upravte podle návodu vašeho GSM modulu</b> – výchozí jsou jen příklad.</div>
+      <div class="hint">Zařízení ovládaná přes SMS: <code>HESLO ADD č1, č2, …</code>, <code>HESLO DEL …</code>, <code>HESLO LIST</code>.
+        Proměnné šablon: <code>{heslo}</code>, <code>{cisla}</code> (čísla dávky oddělená „, “). „Čísel v SMS“ = kolik čísel se pošle
+        v jedné SMS (závora 10, brána 1). Formát čísla „9 číslic“ posílá česká čísla bez +420 (slovenská s +421).</div>
       <div id="gsmEnts"></div>
       <h3 style="margin:16px 0 4px;font-size:14px">Kvóty rolí (počet čísel pro roli v zařízení)</h3>
       <div class="hint">Prázdné = role do zařízení nesmí (operátor nemůže přidávat; správce ano). Součet kvót nesmí překročit maximum zařízení.</div>
@@ -1230,7 +1229,9 @@ async function loadGsm(force = false) {
       }).join(' ');
       return `<div class="stat" style="min-width:260px"><span class="mute">${esc(e.name)}${e.device_phone ? ' · ' + esc(e.device_phone) : ''}</span>
         <b>${e.used} / ${e.max}</b>${e.pending ? ` <span class="pill PENDING">${e.pending} čeká na SMS</span>` : ''}
-        <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">${roles || '<span class="mute" style="font-size:12px">kvóty rolí nejsou nastavené</span>'}</div></div>`;
+        <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">${roles || '<span class="mute" style="font-size:12px">kvóty rolí nejsou nastavené</span>'}</div>
+        ${isAdmin() ? `<div style="margin-top:8px;display:flex;gap:6px"><button class="btn sm" onclick="gsmListDlg('${esc(e.id)}')">📥 Načíst výpis LIST</button>
+          <button class="btn sm" onclick="gsmResyncDlg('${esc(e.id)}')">🔄 Nahrát vše znovu</button></div>` : ''}</div>`;
     }).join('');
     const pend = GSM.entities.reduce((a, e) => a + e.pending, 0);
     $('#gsm-smsbtn').textContent = '📨 SMS k odeslání' + (pend ? ` (${pend})` : '');
@@ -1256,7 +1257,7 @@ function renderGsm() {
         onkeydown="if(event.key==='Enter')gsmPhone('${esc(u.id)}')"> <button class="btn sm" onclick="gsmPhone('${esc(u.id)}')" ${dis} title="Uložit telefon">💾</button></td>
       ${GSM.entities.map(e => { const m = mem(u.id, e.id), on = m && m.state !== 'remove', st = m && GSM_ST[m.state];
         return `<td style="white-space:nowrap"><label class="inline"><input type="checkbox" ${on ? 'checked' : ''} ${dis || (!ph && !on ? 'disabled title="Nejdřív zadejte telefon"' : '')}
-          onchange="gsmToggle('${esc(u.id)}','${esc(e.id)}',this)">${m ? ` <span class="pill ${st[1]}" title="pozice ${m.slot}">${st[0]} · ${m.slot}</span>` : ''}</label></td>`; }).join('')}</tr>`;
+          onchange="gsmToggle('${esc(u.id)}','${esc(e.id)}',this)">${m ? ` <span class="pill ${st[1]}">${st[0]}</span>` : ''}</label></td>`; }).join('')}</tr>`;
   }).join('') || `<tr><td colspan="${3 + GSM.entities.length}" class="mute">Nikdo neodpovídá filtru</td></tr>`;
   if (list.length > 500) $('#gsm-rows').insertAdjacentHTML('beforeend', `<tr><td colspan="9" class="mute">… a dalších ${list.length - 500} – upřesněte filtr</td></tr>`);
 }
@@ -1268,29 +1269,101 @@ async function gsmToggle(uid, eid, cb) {
   try { await api('PUT', `/api/gsm/member/${uid}`, {entity_id: eid, on: cb.checked}); await loadGsm(); }
   catch (e) { cb.checked = !cb.checked; toast(e.message, false); }
 }
+const copyBtn = (txt, label = '📋') => `<button class="btn sm" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(txt))});toast('Zkopírováno')">${label}</button>`;
+const smsCard = (e, b, k, withCb = true) => `<div class="card" style="margin:6px 0;padding:10px">
+  <div style="display:flex;gap:8px;align-items:center">${withCb ? `<input type="checkbox" checked data-e="${esc(e.id)}" data-k="${k}" style="width:auto;flex:none">` : ''}
+    ${b.action === 'add' ? '<span class="pill ACTIVE">ADD</span>' : '<span class="pill DEACTIVATED">DEL</span>'}
+    <code style="user-select:all;flex:1;min-width:0;word-break:break-word">${esc(b.sms)}</code>${copyBtn(b.sms)}</div>
+  ${b.items.some(i => i.name) ? `<div class="mute" style="font-size:12px;margin-top:4px">${b.items.map(i => esc((i.name ? i.name + ' ' : '') + i.phone)).join(' · ')}</div>` : ''}</div>`;
+let GSMSMS = null;
 async function gsmSmsDlg() {
   await run(async () => {
-    const data = await api('GET', '/api/gsm/sms');
+    GSMSMS = await api('GET', '/api/gsm/sms');
     $('#sTitle').textContent = 'Nastavovací SMS k odeslání';
-    $('#sBody').innerHTML = data.map(e => `<h3 style="margin:14px 0 6px">${esc(e.name)} ${e.device_phone ? `→ <span style="font-family:monospace">${esc(e.device_phone)}</span>` : '<span class="mute">(číslo zařízení není v nastavení)</span>'}</h3>` +
-      (e.items.length ? `<table class="mini"><thead><tr><th><input type="checkbox" checked onchange="this.closest('table').querySelectorAll('tbody input').forEach(c=>c.checked=this.checked)"></th><th>Akce</th><th>Jméno</th><th>Pozice</th><th>SMS</th><th></th></tr></thead><tbody>` +
-        e.items.map(i => `<tr><td><input type="checkbox" checked data-e="${esc(e.id)}" data-u="${esc(i.ua_user_id)}"></td>
-          <td>${i.action === 'add' ? '<span class="pill ACTIVE">přidat</span>' : '<span class="pill DEACTIVATED">odebrat</span>'}</td>
-          <td>${esc(i.name || '')}<div class="mute" style="font-size:12px">${esc(i.phone || '')}</div></td><td>${i.slot}</td>
-          <td><code style="user-select:all">${esc(i.sms)}</code></td>
-          <td><button class="btn sm" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(i.sms))});toast('Zkopírováno')">📋</button></td></tr>`).join('') +
-        `</tbody></table><div style="display:flex;gap:8px;margin-top:8px"><button class="btn sm" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(e.items.map(i => i.sms).join('\n')))});toast('Zkopírováno vše')">📋 Kopírovat vše</button>
+    $('#sBody').innerHTML = GSMSMS.map(e => `<h3 style="margin:14px 0 6px">${esc(e.name)} ${e.device_phone ? `→ <span style="font-family:monospace">${esc(e.device_phone)}</span>` : '<span class="mute">(číslo zařízení není v nastavení)</span>'}</h3>` +
+      (e.sms.length ? `<div class="hint">Odešlete v tomto pořadí (nejdřív DEL, pak ADD), po ${e.batch} ${e.batch === 1 ? 'čísle' : 'číslech'} v SMS.</div>` +
+        e.sms.map((b, k) => smsCard(e, b, k)).join('') +
+        `<div style="display:flex;gap:8px;margin-top:8px">${copyBtn(e.sms.map(b => b.sms).join('\n'), '📋 Kopírovat vše')}
           <button class="btn sm primary" onclick="gsmSent('${esc(e.id)}')">✔ Označit vybrané jako odeslané</button></div>`
         : '<div class="mute">Nic k odeslání.</div>')).join('') +
-      '<div class="hint" style="margin-top:12px">SMS odešlete z telefonu na číslo zařízení. Teprve po odeslání je označte – přidaní se pak počítají jako „v zařízení“, odebraným se uvolní pozice.</div>';
+      '<div class="hint" style="margin-top:12px">SMS odešlete z telefonu na číslo zařízení a teprve pak je označte. Kontrolu uděláte příkazem LIST (📥 Načíst výpis LIST u zařízení).</div>';
     $('#sdlg').showModal();
   });
 }
 async function gsmSent(eid) {
-  const users = [...document.querySelectorAll(`#sBody input[data-e="${eid}"]:checked`)].map(c => c.dataset.u);
-  if (!users.length) return toast('Nic není vybráno', false);
-  if (!confirm(`Opravdu byly odeslány ${users.length} SMS?`)) return;
-  await run(async () => { await api('POST', '/api/gsm/sent', {entity_id: eid, users}); $('#sdlg').close(); await loadGsm(); }, 'Označeno jako odeslané');
+  const e = GSMSMS.find(x => x.id === eid);
+  const sel = [...document.querySelectorAll(`#sBody input[data-e="${eid}"]:checked`)].map(c => e.sms[+c.dataset.k]);
+  if (!sel.length) return toast('Nic není vybráno', false);
+  if (!confirm(`Opravdu bylo odesláno ${sel.length} SMS?`)) return;
+  const items = sel.flatMap(b => b.items);
+  await run(async () => {
+    await api('POST', '/api/gsm/sent', {entity_id: eid, users: [...new Set(items.filter(i => i.ua_user_id).map(i => i.ua_user_id))],
+      orphans: items.filter(i => !i.ua_user_id).map(i => i.phone)});
+    $('#sdlg').close(); await loadGsm();
+  }, 'Označeno jako odeslané');
+}
+async function gsmListDlg(eid) {
+  const pend = await api('GET', '/api/gsm/sms').catch(() => []);
+  const e = pend.find(x => x.id === eid) || {name: eid, list_sms: 'HESLO LIST'};
+  $('#sTitle').textContent = `${e.name} – výpis čísel ze zařízení (LIST)`;
+  $('#sBody').innerHTML = `<ol style="padding-left:18px;line-height:1.7">
+      <li>Pošlete na ${e.device_phone ? `<b style="font-family:monospace">${esc(e.device_phone)}</b>` : 'číslo zařízení'} SMS <code>${esc(e.list_sms)}</code> ${copyBtn(e.list_sms)}</li>
+      <li>Zařízení odpoví jednou nebo více SMS se seznamem čísel; poslední končí <code>konec/end</code>.</li>
+      <li>Vložte sem text <b>všech</b> odpovědí za sebou a klikněte Vyhodnotit.</li></ol>
+    ${e.list_imported ? `<div class="hint">Poslední import: ${new Date(e.list_imported).toLocaleString('cs-CZ')}</div>` : ''}
+    <textarea id="gsmListTxt" rows="8" style="width:100%;font-family:monospace" placeholder="606937635, 725887985, … konec/end."></textarea>
+    <div style="margin-top:8px"><button class="btn primary" onclick="gsmListImport('${esc(eid)}')">Vyhodnotit</button></div>
+    <div id="gsmListRes" style="margin-top:12px"></div>`;
+  $('#sdlg').showModal();
+}
+async function gsmListImport(eid) {
+  await run(async () => {
+    const r = await api('POST', `/api/gsm/list/${eid}`, {text: $('#gsmListTxt').value});
+    const userOpts = USERS.filter(u => !GSM.phones[u.id]).map(u => `<option value="${esc(u.id)}">${esc(fullName(u))}${u.role_id ? ' (' + esc(roleName(u.role_id) || '') + ')' : ''}</option>`).join('');
+    $('#gsmListRes').innerHTML = (r.complete ? `<div>✅ Výpis je úplný (konec/end) – ${r.count} čísel.</div>`
+        : `<div class="err">⚠ Ve výpisu chybí „konec/end“ – nejspíš nejsou vložené všechny SMS (${r.count} čísel). Čísla, která v zařízení chybí, proto nebyla zařazena k přidání.</div>`) +
+      `<div class="mute" style="margin:6px 0">Potvrzeno v zařízení: ${r.confirmed.length}${r.to_add.length ? ` · v zařízení chybí, zařazeno k přidání: <b>${r.to_add.length}</b> (${esc(r.to_add.join(', '))})` : ''}${r.removed_done.length ? ` · už odebráno: ${r.removed_done.length}` : ''}</div>` +
+      (r.unknown.length ? `<h3 style="margin:12px 0 6px">Čísla v zařízení, která SyncPro nezná (${r.unknown.length})</h3>
+        <div class="hint">Přiřaďte číslo uživateli (bere se jako „v zařízení“), nebo ho naplánujte ke smazání (přidá se SMS DEL).</div>
+        <table class="mini"><tbody>${r.unknown.map((u, i) => `<tr id="gu-${i}"><td style="font-family:monospace">${esc(u.phone)}</td>
+          <td>${u.ua_user_id ? `<b>${esc(u.name)}</b> <span class="mute">(číslo už je u uživatele)</span>
+              <button class="btn sm primary" onclick="gsmAssign('${esc(eid)}','${esc(u.phone)}','${esc(u.ua_user_id)}',${i})">Potvrdit v zařízení</button>`
+            : `<select id="gus-${i}" style="max-width:280px"><option value="">— vyberte uživatele —</option>${userOpts}</select>
+              <button class="btn sm primary" onclick="gsmAssign('${esc(eid)}','${esc(u.phone)}',$('#gus-${i}').value,${i})">Přiřadit</button>`}
+            <button class="btn sm danger" onclick="gsmOrphanDel('${esc(eid)}','${esc(u.phone)}',${i})">Smazat ze zařízení</button></td></tr>`).join('')}</tbody></table>`
+        : '<div>Všechna čísla v zařízení jsou přiřazená.</div>');
+    loadGsm();
+  });
+}
+async function gsmAssign(eid, phone, uid, i) {
+  if (!uid) return toast('Vyberte uživatele', false);
+  await run(async () => { await api('POST', `/api/gsm/device/${eid}`, {phone, ua_user_id: uid}); $('#gu-' + i).innerHTML = `<td colspan="2">✅ ${esc(phone)} přiřazeno</td>`; await loadGsm(); });
+}
+async function gsmOrphanDel(eid, phone, i) {
+  await run(async () => { await api('POST', `/api/gsm/device/${eid}`, {phone, delete: true}); $('#gu-' + i).innerHTML = `<td colspan="2">🗑 ${esc(phone)} – SMS DEL čeká v „SMS k odeslání“</td>`; await loadGsm(); });
+}
+async function gsmResyncDlg(eid) {
+  await run(async () => {
+    const r = await api('GET', `/api/gsm/resync/${eid}`);
+    $('#sTitle').textContent = `${r.name} – kompletní nahrání čísel znovu`;
+    $('#sBody').innerHTML = `<div class="hint">Použijte, když stav zařízení neodpovídá SyncPro. Zařízení se nejdřív vyprázdní podle posledního výpisu LIST a pak se nahrají všechna platná čísla ze SyncPro.</div>
+      <h3 style="margin:12px 0 6px">1. Aktuální výpis</h3>
+      <div>Pošlete <code>${esc(r.list_sms)}</code> ${copyBtn(r.list_sms)} na ${esc(r.device_phone || 'zařízení')} a odpověď vložte přes <b>📥 Načíst výpis LIST</b>.
+        ${r.list_imported ? `Poslední výpis: ${new Date(r.list_imported).toLocaleString('cs-CZ')} (${r.device_count} čísel).` : '<b class="err">Výpis ještě nebyl načten – bez něj nevím, co smazat.</b>'}</div>
+      <h3 style="margin:12px 0 6px">2. Smazat všechna čísla (${r.delete.length} SMS)</h3>
+      ${r.delete.map(b => smsCard({id: eid}, b, 0, false)).join('') || '<div class="mute">Podle výpisu není co mazat.</div>'}
+      <h3 style="margin:12px 0 6px">3. Nahrát platná čísla (${r.add.length} SMS)</h3>
+      ${r.add.map(b => smsCard({id: eid}, b, 0, false)).join('') || '<div class="mute">V SyncPro nejsou žádná čísla pro toto zařízení.</div>'}
+      <h3 style="margin:12px 0 6px">4. Kontrola</h3>
+      <div>Po odeslání všeho klikněte níže a pak znovu pošlete <code>${esc(r.list_sms)}</code> a výpis načtěte – SyncPro ověří, že sedí.</div>
+      <div style="margin-top:10px">${copyBtn([...r.delete, ...r.add].map(b => b.sms).join('\n'), '📋 Kopírovat všechny SMS')}
+        <button class="btn primary" onclick="gsmResyncDone('${esc(eid)}')">✔ Všechny SMS jsou odeslané</button></div>`;
+    $('#sdlg').showModal();
+  });
+}
+async function gsmResyncDone(eid) {
+  if (!confirm('Opravdu byly odeslány všechny SMS (DEL i ADD)?')) return;
+  await run(async () => { const r = await api('POST', `/api/gsm/resync/${eid}`); $('#sdlg').close(); await loadGsm(); toast(`Hotovo – v zařízení ${r.count} čísel. Ověřte příkazem LIST.`); });
 }
 ['#gsm-q', '#gsm-role', '#gsm-f'].forEach(s => $(s).addEventListener('input', renderGsm));
 
@@ -1304,7 +1377,10 @@ async function gsmLoadCfg() {
       <div><label>Heslo zařízení ${e.has_password ? '(uloženo – prázdné = beze změny)' : ''}</label><input id="ge-pw-${i}" type="password" autocomplete="new-password"></div></div>
     <div class="row2"><div><label>Šablona SMS – přidat</label><input id="ge-add-${i}" value="${esc(e.tpl_add || '')}" style="font-family:monospace"></div>
       <div><label>Šablona SMS – odebrat</label><input id="ge-rem-${i}" value="${esc(e.tpl_remove || '')}" style="font-family:monospace"></div></div>
-    <div class="row2"><div><label>První pozice</label><input id="ge-start-${i}" type="number" min="0" value="${e.slot_start ?? 1}"></div><div></div></div></div>`).join('');
+    <div class="row2"><div><label>Šablona SMS – výpis</label><input id="ge-list-${i}" value="${esc(e.tpl_list || '')}" style="font-family:monospace"></div>
+      <div class="row2" style="margin:0"><div><label>Čísel v SMS</label><input id="ge-batch-${i}" type="number" min="1" max="50" value="${e.batch || 1}"></div>
+        <div><label>Formát čísla</label><select id="ge-fmt-${i}">${[['local', '9 číslic'], ['intl', '+420…'], ['00', '00420…']].map(([v, l]) =>
+          `<option value="${v}" ${e.number_format === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div></div></div>`).join('');
   $('#gsmQHead').innerHTML = `<tr><th>Role</th>${GSMC.entities.map(e => `<th>${esc(e.name)} (max ${e.max})</th>`).join('')}</tr>`;
   $('#gsmQ').innerHTML = GSMC.roles.map(r => `<tr><td>${esc(r.name)}</td>${GSMC.entities.map(e =>
     `<td><input type="number" min="0" style="width:90px" data-q-e="${esc(e.id)}" data-q-r="${esc(r.group_id)}" value="${(GSMC.quotas[e.id] || {})[r.group_id] ?? ''}"></td>`).join('')}</tr>`).join('')
@@ -1313,7 +1389,8 @@ async function gsmLoadCfg() {
 const gsmSaveCfg = () => run(async () => {
   const entities = GSMC.entities.map((e, i) => ({id: e.id, name: $('#ge-name-' + i).value, max: +$('#ge-max-' + i).value,
     device_phone: $('#ge-phone-' + i).value.trim(), password: $('#ge-pw-' + i).value || null,
-    tpl_add: $('#ge-add-' + i).value, tpl_remove: $('#ge-rem-' + i).value, slot_start: +$('#ge-start-' + i).value}));
+    tpl_add: $('#ge-add-' + i).value, tpl_remove: $('#ge-rem-' + i).value, tpl_list: $('#ge-list-' + i).value,
+    batch: +$('#ge-batch-' + i).value, number_format: $('#ge-fmt-' + i).value, slot_start: e.slot_start || 1}));
   const quotas = {};
   document.querySelectorAll('#gsmQ input[data-q-e]').forEach(x => { if (x.value !== '') (quotas[x.dataset.qE] ||= {})[x.dataset.qR] = +x.value; });
   await api('PUT', '/api/gsm/config', {entities, quotas}); GSM = null; await gsmLoadCfg();
