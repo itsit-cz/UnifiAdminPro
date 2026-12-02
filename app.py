@@ -2536,20 +2536,36 @@ async def add_card_uid(uid: str, c: CardUidIn, who: str = Depends(auth)):
             raise HTTPException(409, f"Karta {nfc} je přiřazena uživateli {name}. Potvrďte přeřazení.")
         token, how = existing["token"], "existující karta"
     else:
-        body = await ua.request("POST", "/credentials/nfc_cards/import",
-                                files={"file": ("cards.csv", f"{nfc},{nfc}\n".encode(), "text/csv")},
-                                raise_on_code=False)
-        if body.get("code") != "SUCCESS":
-            hint = (" – import karet podle UID vyžaduje UniFi Access 3.3.10 nebo novější"
-                    if "NOT_FOUND" in str(body.get("code")) or body.get("code") is None else "")
-            raise HTTPException(400, f"Import karty selhal: {body.get('code')}: {body.get('msg')}{hint}")
-        rec = next((x for x in body.get("data") or [] if str(x.get("nfc_id", "")).upper() == nfc), None) \
-            or next(iter(body.get("data") or []), {})
+        # dokumentovaný formát je „UID,přezdívka“ bez hlavičky; při obecné chybě zkusíme další varianty
+        variants = [f"{nfc},{nfc}\n", f"{nfc}\n", f"nfc_id,alias\n{nfc},{nfc}\n", f"{nfc},\n"]
+        tried, rec = [], {}
+        for csv_text in variants:
+            body = await ua.request("POST", "/credentials/nfc_cards/import",
+                                    files={"file": ("cards.csv", csv_text.encode(), "text/csv")}, raise_on_code=False)
+            tried.append(f"{csv_text.strip()!r} → {body.get('code')}: {body.get('msg') or ''}".strip())
+            if body.get("code") == "SUCCESS":
+                rec = next((x for x in body.get("data") or [] if str(x.get("nfc_id", "")).upper() == nfc), None) \
+                    or next(iter(body.get("data") or []), {})
+                if rec.get("token"):
+                    break
+            elif body.get("code") not in ("CODE_SYSTEM_ERROR", "CODE_PARAMS_INVALID", None):
+                break
+        if not rec.get("token") and (body.get("code") != "SUCCESS"):
+            hint = (" – import karet podle UID vyžaduje UniFi Access 3.3.10 nebo novější a API token s oprávněním "
+                    "edit:credential; zkontrolujte také, že jsou v Access povoleny karty třetích stran"
+                    if body.get("code") in ("CODE_SYSTEM_ERROR", "CODE_NOT_FOUND", None) or "NOT_FOUND" in str(body.get("code")) else "")
+            print("[nfc] import selhal: " + " | ".join(tried), flush=True)
+            raise HTTPException(400, f"Krok 1/2 – založení karty {nfc} v UniFi selhalo: {body.get('code')}: "
+                                     f"{body.get('msg')}{hint}. Zkoušené formáty: " + "; ".join(tried))
         token = rec.get("token")
         if not token:
             raise HTTPException(400, f"UniFi kartu {nfc} nepřijal (prázdný token) – zkontrolujte, zda není přezdívka "
                                      f"už použita jinou kartou a zda jsou povoleny karty třetích stran")
-    await ua.request("PUT", f"/users/{uid}/nfc_cards", json={"token": token, "force_add": c.force_add})
+    try:
+        await ua.request("PUT", f"/users/{uid}/nfc_cards", json={"token": token, "force_add": c.force_add})
+    except HTTPException as e:
+        nfc_db_put(token, nfc, None, "ručně (UID)")   # karta už v inventáři je – zapamatovat UID
+        raise HTTPException(e.status_code, f"Krok 2/2 – přiřazení karty {nfc} uživateli selhalo: {e.detail}")
     d = await card_detail(token)
     nfc_db_put(token, nfc, d.get("display_id"), "ručně (UID)")
     audit(who, "card_add", {"user_id": uid, "card": nfc, "how": how})
@@ -2562,6 +2578,8 @@ async def add_card(uid: str, c: CardIn, who: str = Depends(auth)):
     token = c.token.strip()
     if not token:
         raise HTTPException(400, "Chybí token karty")
+    if _HEX_UID.match(re.sub(r"[\s:\-]", "", token).upper()):
+        return await add_card_uid(uid, CardUidIn(uid=token, force_add=c.force_add), who)
     await ua.request("PUT", f"/users/{uid}/nfc_cards", json={"token": token, "force_add": c.force_add})
     try:
         d = await card_detail(token)
