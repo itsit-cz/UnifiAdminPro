@@ -1398,6 +1398,11 @@ def db():
     CREATE TABLE IF NOT EXISTS gsm_member (
         entity_id TEXT NOT NULL, ua_user_id TEXT NOT NULL, slot INTEGER NOT NULL, state TEXT NOT NULL,
         phone_sent TEXT, name TEXT, updated TEXT, updated_by TEXT, PRIMARY KEY (entity_id, ua_user_id));
+    CREATE TABLE IF NOT EXISTS gsm_device (
+        entity_id TEXT NOT NULL, phone TEXT NOT NULL, imported TEXT, PRIMARY KEY (entity_id, phone));
+    CREATE TABLE IF NOT EXISTS gsm_orphan (
+        entity_id TEXT NOT NULL, phone TEXT NOT NULL, state TEXT NOT NULL, updated TEXT, updated_by TEXT,
+        PRIMARY KEY (entity_id, phone));
     CREATE TABLE IF NOT EXISTS nfc_card (
         token TEXT PRIMARY KEY, uid TEXT, display_id TEXT, source TEXT, created TEXT, updated TEXT);
     CREATE INDEX IF NOT EXISTS ix_nfc_uid ON nfc_card(uid);
@@ -2443,12 +2448,17 @@ async def remove_pin(uid: str, who: str = Depends(auth)):
 # Entity (brána, závora…) a kvóty rolí jsou v config.json, čísla a obsazení pozic v syncpro.db.
 # Stav pozice: add = čeká na odeslání SMS „přidat“, active = v zařízení, remove = čeká na SMS „odebrat“.
 _PHONE = re.compile(r"^\+42[01]\d{9}$")
+# Modul přijímá „HESLO ADD č1, č2, …“, „HESLO DEL č1, …“ a „HESLO LIST“ (odpověď: čísla po SMS, poslední končí „konec/end“).
 GSM_DEFAULTS = [
-    {"id": "brana", "name": "Brána", "max": 10, "device_phone": "", "slot_start": 1,
-     "tpl_add": "{heslo}#TEL{pozice}#{cislo}#", "tpl_remove": "{heslo}#TEL{pozice}##"},
-    {"id": "zavora", "name": "Závora", "max": 100, "device_phone": "", "slot_start": 1,
-     "tpl_add": "{heslo}#TEL{pozice3}#{cislo}#", "tpl_remove": "{heslo}#TEL{pozice3}##"},
+    {"id": "brana", "name": "Brána", "max": 10, "device_phone": "", "slot_start": 1, "batch": 1,
+     "number_format": "local", "tpl_add": "{heslo} ADD {cisla}", "tpl_remove": "{heslo} DEL {cisla}",
+     "tpl_list": "{heslo} LIST"},
+    {"id": "zavora", "name": "Závora", "max": 100, "device_phone": "", "slot_start": 1, "batch": 10,
+     "number_format": "local", "tpl_add": "{heslo} ADD {cisla}", "tpl_remove": "{heslo} DEL {cisla}",
+     "tpl_list": "{heslo} LIST"},
 ]
+_GSM_OLD_TPL = ("{heslo}#TEL{pozice}#{cislo}#", "{heslo}#TEL{pozice}##", "{heslo}#TEL{pozice3}#{cislo}#",
+                "{heslo}#TEL{pozice3}##")
 
 
 def norm_phone(v) -> str:
@@ -2463,19 +2473,75 @@ def norm_phone(v) -> str:
 
 
 def gsm_entities(cfg: dict) -> list[dict]:
-    return cfg.get("gsm_entities") or [dict(e) for e in GSM_DEFAULTS]
+    ents = cfg.get("gsm_entities") or [dict(e) for e in GSM_DEFAULTS]
+    out = []
+    for e in ents:   # doplnění nových polí / náhrada původních ukázkových šablon
+        d = next((x for x in GSM_DEFAULTS if x["id"] == e.get("id")), GSM_DEFAULTS[-1])
+        e = {**e}
+        for k in ("batch", "number_format", "tpl_list"):
+            e.setdefault(k, d[k])
+        for k in ("tpl_add", "tpl_remove"):
+            if not e.get(k) or e[k] in _GSM_OLD_TPL:
+                e[k] = d[k]
+        out.append(e)
+    return out
 
 
 def gsm_quotas(cfg: dict) -> dict:
     return cfg.get("gsm_quotas") or {}      # {entity_id: {role_id: kvóta}}
 
 
-def gsm_sms(e: dict, slot: int, phone: str, add: bool) -> str:
-    tpl = e.get("tpl_add" if add else "tpl_remove") or ""
-    vals = {"heslo": dec(e.get("password")) or "", "pozice": str(slot), "pozice2": f"{slot:02d}",
-            "pozice3": f"{slot:03d}", "cislo": phone or "", "cislo_bez_predvolby": (phone or "")[4:],
-            "cislo_00": ("00" + phone[1:]) if phone else ""}
+def gsm_fmt(e: dict, phone: str) -> str:
+    """Číslo v SMS: local = 9 číslic bez +420 (slovenská čísla s +421), intl = +420…, 00 = 00420…"""
+    f = e.get("number_format") or "local"
+    if f == "intl":
+        return phone
+    if f == "00":
+        return "00" + phone[1:]
+    return phone[4:] if phone.startswith("+420") else phone
+
+
+def gsm_key(phone: str) -> str:
+    """Porovnávací klíč čísla = posledních 9 číslic."""
+    return re.sub(r"\D", "", phone or "")[-9:]
+
+
+def gsm_tpl(e: dict, kind: str, phones: list[str] | None = None, phone: str = "", slot: int = 0) -> str:
+    tpl = e.get({"add": "tpl_add", "remove": "tpl_remove", "list": "tpl_list"}[kind]) or ""
+    nums = [gsm_fmt(e, p) for p in phones or ([phone] if phone else [])]
+    vals = {"heslo": dec(e.get("password")) or "HESLO", "cisla": ", ".join(nums), "cislo": nums[0] if nums else "",
+            "pozice": str(slot), "pozice2": f"{slot:02d}", "pozice3": f"{slot:03d}",
+            "cislo_00": ("00" + phone[1:]) if phone else "", "cislo_bez_predvolby": (phone or "")[4:]}
     return re.sub(r"\{(\w+)\}", lambda m: vals.get(m.group(1), m.group(0)), tpl)
+
+
+def gsm_batches(e: dict, kind: str, items: list[dict]) -> list[dict]:
+    """Rozdělí čísla do SMS po e['batch'] kusech. items: [{phone, ua_user_id|None, name}]"""
+    n = max(1, int(e.get("batch") or 1))
+    out = []
+    for i in range(0, len(items), n):
+        chunk = items[i:i + n]
+        out.append({"action": kind, "items": chunk, "sms": gsm_tpl(e, kind, [x["phone"] for x in chunk])})
+    return out
+
+
+def gsm_parse_list(text: str) -> tuple[list[str], bool]:
+    """Čísla z odpovědí na LIST (9 číslic, případně s předvolbou) + zda byl výpis úplný (konec/end)."""
+    found, seen = [], set()
+    for m in re.finditer(r"(?:\+|00)?\d[\d ]{7,15}\d", text or ""):
+        d = re.sub(r"\D", "", m.group(0))
+        if m.group(0).startswith("00"):
+            d = d[2:]
+        if len(d) == 9:
+            p = "+420" + d
+        elif len(d) == 12 and d[:3] in ("420", "421"):
+            p = "+" + d
+        else:
+            continue
+        if gsm_key(p) not in seen:
+            seen.add(gsm_key(p))
+            found.append(p)
+    return found, bool(re.search(r"konec|\bend\b", text or "", re.I))
 
 
 @app.get("/api/gsm")
@@ -2588,11 +2654,8 @@ async def gsm_member_set(uid: str, g: GsmMemberIn, who: str = Depends(auth)):
                 con.execute("UPDATE gsm_member SET state=?, updated=?, updated_by=? WHERE entity_id=? AND ua_user_id=?",
                             (st, now, who, e["id"], uid))
             else:
-                start = int(e.get("slot_start") or 1)
                 taken = {r["slot"] for r in rows}
-                slot = next(i for i in range(start, start + mx + len(rows) + 1) if i not in taken)
-                if slot >= start + mx:
-                    raise HTTPException(409, f"{e['name']}: žádná volná pozice – nejdřív odešlete čekající SMS „odebrat“")
+                slot = next(i for i in range(1, 100000) if i not in taken)   # jen pořadí, modul pozice nepoužívá
                 con.execute("INSERT INTO gsm_member(entity_id, ua_user_id, slot, state, name, updated, updated_by) "
                             "VALUES (?,?,?,?,?,?,?)", (e["id"], uid, slot, "add", ph["name"], now, who))
         else:
@@ -2607,37 +2670,53 @@ async def gsm_member_set(uid: str, g: GsmMemberIn, who: str = Depends(auth)):
     return {"ok": True}
 
 
+def _gsm_visible(cfg, acc, m, uid):
+    return acc.get("role") == "admin" or can_view(cfg, acc, m.get(uid))
+
+
 @app.get("/api/gsm/sms")
 async def gsm_pending(who: str = Depends(auth)):
+    """Čekající změny rozdělené do SMS (DEL napřed, pak ADD) po dávkách podle zařízení."""
     cfg = load_cfg()
     acc = get_account(cfg, who)
     m = await membership()
     with _db_lock, db() as con:
         rows = [dict(r) for r in con.execute("SELECT g.*, p.phone FROM gsm_member g LEFT JOIN gsm_phone p "
                                              "ON p.ua_user_id = g.ua_user_id WHERE g.state IN ('add','remove') "
-                                             "ORDER BY g.entity_id, g.slot").fetchall()]
+                                             "ORDER BY g.updated").fetchall()]
+        orphans = [dict(r) for r in con.execute("SELECT * FROM gsm_orphan WHERE state='remove'").fetchall()]
+        snap = {r["entity_id"]: r["t"] for r in con.execute(
+            "SELECT entity_id, MAX(imported) t FROM gsm_device GROUP BY entity_id").fetchall()}
     out = []
     for e in gsm_entities(cfg):
-        items = []
+        dels, adds = [], []
         for r in rows:
-            if r["entity_id"] != e["id"] or not (acc.get("role") == "admin" or can_view(cfg, acc, m.get(r["ua_user_id"]))):
+            if r["entity_id"] != e["id"] or not _gsm_visible(cfg, acc, m, r["ua_user_id"]):
                 continue
-            add = r["state"] == "add"
-            ph = r["phone"] if add else (r["phone_sent"] or r["phone"])
-            items.append({"ua_user_id": r["ua_user_id"], "name": r["name"], "slot": r["slot"], "action": r["state"],
-                          "phone": ph, "sms": gsm_sms(e, r["slot"], ph, add)})
-        out.append({"id": e["id"], "name": e["name"], "device_phone": e.get("device_phone") or "", "items": items})
+            if r["state"] == "add" and r["phone_sent"] and r["phone_sent"] != r["phone"]:   # změna čísla
+                dels.append({"phone": r["phone_sent"], "ua_user_id": r["ua_user_id"], "name": r["name"]})
+            if r["state"] == "add":
+                adds.append({"phone": r["phone"], "ua_user_id": r["ua_user_id"], "name": r["name"]})
+            else:
+                dels.append({"phone": r["phone_sent"] or r["phone"], "ua_user_id": r["ua_user_id"], "name": r["name"]})
+        if acc.get("role") == "admin":
+            dels += [{"phone": o["phone"], "ua_user_id": None, "name": "neznámé číslo"} for o in orphans
+                     if o["entity_id"] == e["id"]]
+        out.append({"id": e["id"], "name": e["name"], "device_phone": e.get("device_phone") or "",
+                    "batch": int(e.get("batch") or 1), "list_sms": gsm_tpl(e, "list"), "list_imported": snap.get(e["id"]),
+                    "sms": gsm_batches(e, "remove", dels) + gsm_batches(e, "add", adds)})
     return out
 
 
 class GsmSentIn(BaseModel):
     entity_id: str
-    users: list[str]
+    users: list[str] = []
+    orphans: list[str] = []
 
 
 @app.post("/api/gsm/sent")
 async def gsm_sent(s_: GsmSentIn, who: str = Depends(auth)):
-    """Označí SMS jako odeslané: přidané → v zařízení, odebrané → pozice se uvolní."""
+    """Označí SMS jako odeslané: přidané → v zařízení, odebrané → záznam zmizí, neznámá čísla smazána."""
     cfg = load_cfg()
     acc = get_account(cfg, who)
     m = await membership()
@@ -2653,11 +2732,155 @@ async def gsm_sent(s_: GsmSentIn, who: str = Depends(auth)):
             if r["state"] == "add":
                 con.execute("UPDATE gsm_member SET state='active', phone_sent=?, updated=?, updated_by=? "
                             "WHERE entity_id=? AND ua_user_id=?", (r["phone"], now, who, s_.entity_id, uid))
+                if r["phone_sent"] and r["phone_sent"] != r["phone"]:
+                    con.execute("DELETE FROM gsm_device WHERE entity_id=? AND phone=?", (s_.entity_id, r["phone_sent"]))
+                con.execute("INSERT OR IGNORE INTO gsm_device(entity_id, phone, imported) VALUES (?,?,NULL)",
+                            (s_.entity_id, r["phone"]))
             elif r["state"] == "remove":
                 con.execute("DELETE FROM gsm_member WHERE entity_id=? AND ua_user_id=?", (s_.entity_id, uid))
-            done.append(f"{r['name']} ({r['state']}, pozice {r['slot']})")
+                con.execute("DELETE FROM gsm_device WHERE entity_id=? AND phone=?", (s_.entity_id, r["phone_sent"] or r["phone"]))
+            done.append(f"{r['name']} ({'přidán' if r['state'] == 'add' else 'odebrán'})")
+        if acc.get("role") == "admin":
+            for ph in s_.orphans:
+                con.execute("DELETE FROM gsm_orphan WHERE entity_id=? AND phone=?", (s_.entity_id, ph))
+                con.execute("DELETE FROM gsm_device WHERE entity_id=? AND phone=?", (s_.entity_id, ph))
+                done.append(f"{ph} (smazáno)")
     audit(who, "gsm_sent", {"entity": s_.entity_id, "items": ", ".join(done)})
     return {"ok": True, "count": len(done)}
+
+
+class GsmListIn(BaseModel):
+    text: str
+
+
+@app.post("/api/gsm/list/{eid}")
+async def gsm_list_import(eid: str, li: GsmListIn, who: str = Depends(admin)):
+    """Vložené odpovědi na LIST → stav zařízení. Skutečnost má přednost: známá čísla = v zařízení,
+    co v zařízení chybí, se zařadí k přidání, neznámá čísla se vypíšou k přiřazení nebo smazání."""
+    cfg = load_cfg()
+    e = next((x for x in gsm_entities(cfg) if x["id"] == eid), None)
+    if not e:
+        raise HTTPException(404, "Neznámé zařízení")
+    phones, complete = gsm_parse_list(li.text)
+    if not phones:
+        raise HTTPException(400, "Ve vloženém textu nejsou žádná telefonní čísla")
+    dev = {gsm_key(p): p for p in phones}
+    now = _now()
+    res = {"count": len(phones), "complete": complete, "confirmed": [], "to_add": [], "removed_done": [], "unknown": []}
+    with _db_lock, db() as con:
+        users_by_key = {gsm_key(r["phone"]): dict(r) for r in con.execute("SELECT * FROM gsm_phone").fetchall()}
+        members = {r["ua_user_id"]: dict(r) for r in con.execute(
+            "SELECT g.*, p.phone FROM gsm_member g LEFT JOIN gsm_phone p ON p.ua_user_id=g.ua_user_id WHERE g.entity_id=?",
+            (eid,)).fetchall()}
+        con.execute("DELETE FROM gsm_device WHERE entity_id=?", (eid,))
+        con.executemany("INSERT INTO gsm_device(entity_id, phone, imported) VALUES (?,?,?)", [(eid, p, now) for p in phones])
+        for uid, r in members.items():
+            k_cur, k_sent = gsm_key(r["phone"]), gsm_key(r["phone_sent"] or "")
+            if r["state"] in ("add", "active"):
+                if k_cur in dev:
+                    con.execute("UPDATE gsm_member SET state='active', phone_sent=?, updated=? WHERE entity_id=? AND ua_user_id=?",
+                                (r["phone"], now, eid, uid))
+                    res["confirmed"].append(r["name"])
+                elif complete:
+                    con.execute("UPDATE gsm_member SET state='add', updated=? WHERE entity_id=? AND ua_user_id=?", (now, eid, uid))
+                    res["to_add"].append(r["name"])
+            elif r["state"] == "remove" and complete and k_sent not in dev and k_cur not in dev:
+                con.execute("DELETE FROM gsm_member WHERE entity_id=? AND ua_user_id=?", (eid, uid))
+                res["removed_done"].append(r["name"])
+        known = {gsm_key(r["phone"]) for r in members.values()} | {gsm_key(r["phone_sent"] or "") for r in members.values()}
+        if complete:
+            con.execute("DELETE FROM gsm_orphan WHERE entity_id=? AND state='remove'", (eid,))
+        for k, p in dev.items():
+            if k in known:
+                continue
+            u = users_by_key.get(k)
+            res["unknown"].append({"phone": p, "ua_user_id": u and u["ua_user_id"], "name": u and u["name"]})
+    audit(who, "gsm_list", {"entity": e["name"], "count": len(phones), "complete": complete,
+                            "unknown": len(res["unknown"])})
+    return res
+
+
+class GsmAssignIn(BaseModel):
+    phone: str
+    ua_user_id: str | None = None     # None + delete=True → smazat ze zařízení
+    delete: bool = False
+
+
+@app.post("/api/gsm/device/{eid}")
+async def gsm_device_assign(eid: str, a: GsmAssignIn, who: str = Depends(admin)):
+    """Neznámé číslo ze zařízení: přiřadit uživateli (bere se jako v zařízení), nebo naplánovat smazání."""
+    cfg = load_cfg()
+    e = next((x for x in gsm_entities(cfg) if x["id"] == eid), None)
+    if not e:
+        raise HTTPException(404, "Neznámé zařízení")
+    phone = norm_phone(a.phone)
+    now = _now()
+    if a.delete:
+        with _db_lock, db() as con:
+            con.execute("INSERT INTO gsm_orphan(entity_id, phone, state, updated, updated_by) VALUES (?,?,?,?,?) "
+                        "ON CONFLICT(entity_id, phone) DO UPDATE SET state='remove', updated=excluded.updated",
+                        (eid, phone, "remove", now, who))
+        audit(who, "gsm_orphan_delete", {"entity": e["name"], "phone": phone})
+        return {"ok": True}
+    if not a.ua_user_id:
+        raise HTTPException(400, "Vyberte uživatele")
+    uid = a.ua_user_id
+    name = await _ua_name(uid)
+    with _db_lock, db() as con:
+        cur = con.execute("SELECT phone FROM gsm_phone WHERE ua_user_id=?", (uid,)).fetchone()
+        if cur and gsm_key(cur["phone"]) != gsm_key(phone):
+            raise HTTPException(409, f"{name} už má jiné číslo ({cur['phone']}) – nejdřív ho změňte")
+        other = con.execute("SELECT name FROM gsm_phone WHERE phone=? AND ua_user_id<>?", (phone, uid)).fetchone()
+        if other:
+            raise HTTPException(409, f"Číslo {phone} už má {other['name']}")
+        con.execute("INSERT INTO gsm_phone(ua_user_id, phone, name, updated, updated_by) VALUES (?,?,?,?,?) "
+                    "ON CONFLICT(ua_user_id) DO UPDATE SET name=excluded.name", (uid, phone, name, now, who))
+        taken = {r["slot"] for r in con.execute("SELECT slot FROM gsm_member WHERE entity_id=?", (eid,)).fetchall()}
+        slot = next(i for i in range(1, 10000) if i not in taken)
+        con.execute("INSERT INTO gsm_member(entity_id, ua_user_id, slot, state, phone_sent, name, updated, updated_by) "
+                    "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(entity_id, ua_user_id) DO UPDATE SET state='active', "
+                    "phone_sent=excluded.phone_sent", (eid, uid, slot, "active", phone, name, now, who))
+        con.execute("DELETE FROM gsm_orphan WHERE entity_id=? AND phone=?", (eid, phone))
+    audit(who, "gsm_assign", {"entity": e["name"], "phone": phone, "user": name})
+    return {"ok": True}
+
+
+@app.get("/api/gsm/resync/{eid}")
+async def gsm_resync_plan(eid: str, _: str = Depends(admin)):
+    """Kompletní nahrání znovu: DEL všech čísel z posledního LIST, pak ADD všech platných čísel."""
+    cfg = load_cfg()
+    e = next((x for x in gsm_entities(cfg) if x["id"] == eid), None)
+    if not e:
+        raise HTTPException(404, "Neznámé zařízení")
+    with _db_lock, db() as con:
+        dev = [r["phone"] for r in con.execute("SELECT phone FROM gsm_device WHERE entity_id=? ORDER BY phone", (eid,)).fetchall()]
+        imp = con.execute("SELECT MAX(imported) t FROM gsm_device WHERE entity_id=?", (eid,)).fetchone()["t"]
+        want = [dict(r) for r in con.execute(
+            "SELECT g.ua_user_id, g.name, p.phone FROM gsm_member g JOIN gsm_phone p ON p.ua_user_id=g.ua_user_id "
+            "WHERE g.entity_id=? AND g.state IN ('add','active') ORDER BY g.name", (eid,)).fetchall()]
+    return {"name": e["name"], "device_phone": e.get("device_phone") or "", "list_sms": gsm_tpl(e, "list"),
+            "list_imported": imp, "device_count": len(dev),
+            "delete": gsm_batches(e, "remove", [{"phone": p, "ua_user_id": None, "name": ""} for p in dev]),
+            "add": gsm_batches(e, "add", want)}
+
+
+@app.post("/api/gsm/resync/{eid}")
+async def gsm_resync_done(eid: str, who: str = Depends(admin)):
+    """Po odeslání všech SMS z plánu: zařízení = platná čísla."""
+    now = _now()
+    with _db_lock, db() as con:
+        want = [dict(r) for r in con.execute(
+            "SELECT g.ua_user_id, p.phone FROM gsm_member g JOIN gsm_phone p ON p.ua_user_id=g.ua_user_id "
+            "WHERE g.entity_id=? AND g.state IN ('add','active')", (eid,)).fetchall()]
+        con.execute("DELETE FROM gsm_member WHERE entity_id=? AND state='remove'", (eid,))
+        for w in want:
+            con.execute("UPDATE gsm_member SET state='active', phone_sent=?, updated=?, updated_by=? "
+                        "WHERE entity_id=? AND ua_user_id=?", (w["phone"], now, who, eid, w["ua_user_id"]))
+        con.execute("DELETE FROM gsm_device WHERE entity_id=?", (eid,))
+        con.executemany("INSERT INTO gsm_device(entity_id, phone, imported) VALUES (?,?,NULL)", [(eid, w["phone"]) for w in want])
+        con.execute("DELETE FROM gsm_orphan WHERE entity_id=?", (eid,))
+    audit(who, "gsm_resync", {"entity": eid, "count": len(want)})
+    return {"ok": True, "count": len(want)}
 
 
 class GsmCfgIn(BaseModel):
@@ -2693,7 +2916,9 @@ async def gsm_cfg_set(c: GsmCfgIn, who: str = Depends(admin)):
             ents.append({"id": eid, "name": str(e.get("name") or eid)[:40], "max": mx,
                          "device_phone": norm_phone(e["device_phone"]) if e.get("device_phone") else "",
                          "slot_start": start, "tpl_add": str(e.get("tpl_add") or "")[:300],
-                         "tpl_remove": str(e.get("tpl_remove") or "")[:300],
+                         "tpl_remove": str(e.get("tpl_remove") or "")[:300], "tpl_list": str(e.get("tpl_list") or "")[:300],
+                         "batch": max(1, min(50, int(e.get("batch") or 1))),
+                         "number_format": e.get("number_format") if e.get("number_format") in ("local", "intl", "00") else "local",
                          "password": enc(pw) if pw else (old.get(eid) or {}).get("password")})
     quotas = {}
     for e in ents:
