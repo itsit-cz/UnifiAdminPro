@@ -65,6 +65,17 @@ OU studentů, tříd, vyřazených a zaměstnanců (*Načíst seznam OU*), **Ote
 do tunelu přesměrování `127.0.0.1:25347 → řadič:636`, takže AD ve škole je dostupné i z DC.
 Výchozí OU odpovídají dosavadnímu synchronizačnímu nástroji (`OU=Students,OU=Accounts,DC=vossp,DC=cze`).
 
+## Brána a závora (GSM, nastavení přes SMS)
+
+UniFi → **Brána a závora**: u uživatele se zadá telefon (`+420`/`+421` + 9 číslic) a zaškrtnutím se přidá do zařízení.
+Nastavení → **Brána a závora (GSM)**: zařízení (název, maximum čísel – výchozí brána 10, závora 100, číslo zařízení,
+heslo, první pozice, šablony SMS „přidat“ a „odebrat“) a **kvóty rolí** (součet ≤ maximum zařízení; role bez kvóty
+může přidat jen správce).
+
+Každé číslo dostane v zařízení pozici. Změny čekají jako „SMS k odeslání“ – SyncPro vygeneruje texty SMS podle šablony
+(proměnné `{heslo} {pozice} {pozice2} {pozice3} {cislo} {cislo_00} {cislo_bez_predvolby}`), ty se odešlou z telefonu
+a pak se označí jako odeslané. **Šablony je nutné upravit podle návodu konkrétního GSM modulu.**
+
 ## NFC karty podle UID
 
 V detailu uživatele (UniFi → Uživatelé) lze kartu přidat **zadáním NFC UID** (např. `A0342879`, tlačítko ⇄ obrátí
